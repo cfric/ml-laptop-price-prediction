@@ -35,13 +35,13 @@ log = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    """Configure file logging and verify all required model artifacts exist before the app starts."""
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     root.addHandler(_file_handler)
     log.info("File logging aktiv → %s", _LOG_DIR / "api.log")
 
-    required = ["production_model.pkl", "feature_engineer.pkl",
-                "quantile_low.pkl", "quantile_high.pkl"]
+    required = ["pipeline.pkl", "quantile_low.pkl", "quantile_high.pkl"]
     missing = [f for f in required if not (PROCESSED_DIR / f).exists()]
     if missing:
         log.error("Missing model artifacts: %s — run 'make train' first.", missing)
@@ -49,7 +49,9 @@ async def lifespan(app: FastAPI):
             f"Model artifacts not found: {missing}. Run 'make train' before starting the API."
         )
 
+    # Code vor yield → wird beim Start der Anwendung ausgeführt
     yield
+    # Code nach yield → wird beim Herunterfahren ausgeführt.
 
 
 PROCESSED_DIR = Path(__file__).parent.parent / "data" / "processed"
@@ -77,6 +79,7 @@ app.add_middleware(
 # ─── Request / Response schemas ───────────────────────────────────────────────
 
 class LaptopSpecs(BaseModel):
+    """Request schema containing all hardware and software specifications of a laptop."""
     brand:        str  = Field(...,  example="Lenovo")
     cpu:          str  = Field(...,  example="Intel Core i7-13700H")
     gpu:          str  = Field("",   example="NVIDIA RTX 4060")
@@ -90,6 +93,7 @@ class LaptopSpecs(BaseModel):
 
 
 class PredictionResponse(BaseModel):
+    """Response schema containing the predicted price, confidence interval, and SHAP explainability data."""
     predicted_price:     float
     confidence_interval: list[float]
     shap_values:         dict[str, float]
@@ -99,6 +103,7 @@ class PredictionResponse(BaseModel):
 
 
 class ModelInfo(BaseModel):
+    """Schema representing a single MLflow training run with its metrics and status."""
     run_id:    str
     run_name:  str
     metrics:   dict[str, float]
@@ -109,11 +114,13 @@ class ModelInfo(BaseModel):
 #**********************************************************
 @app.get("/health")
 def health():
+    """Return API health status to confirm the service is running."""
     return {"status": "ok", "model": "LaptopPriceModel@Production"}
 
 
 @app.post("/predict", response_model=PredictionResponse)
 def predict(specs: LaptopSpecs):
+    """Accept laptop specifications and return a price prediction with SHAP explanations."""
     try:
         result = _predict(specs.model_dump())
         return result
@@ -124,7 +131,7 @@ def predict(specs: LaptopSpecs):
 
 @app.get("/shap/summary")
 def shap_summary():
-    """Gibt den SHAP Summary-Plot und Bar-Plot als base64 zurück."""
+    """Return the precomputed SHAP summary and bar plots as base64-encoded PNG strings."""
     summary_path = PROCESSED_DIR / "shap_summary.png"
     bar_path     = PROCESSED_DIR / "shap_bar.png"
 
@@ -139,6 +146,7 @@ def shap_summary():
 
 @app.get("/models", response_model=list[ModelInfo])
 def list_models():
+    """Retrieve the top 10 MLflow training runs for the laptop price experiment, sorted by R² score."""
     try:
         client = mlflow.tracking.MlflowClient()
         experiment = client.get_experiment_by_name("laptop_price_prediction")

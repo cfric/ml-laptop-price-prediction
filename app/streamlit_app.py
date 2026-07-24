@@ -1,6 +1,6 @@
 """
 Streamlit Frontend — Laptop Price Prediction
-Starten: streamlit run app/streamlit_app.py
+Start app: streamlit run app/streamlit_app.py
 """
 
 import base64
@@ -11,7 +11,7 @@ import pandas as pd
 import requests
 import streamlit as st
 import matplotlib
-matplotlib.use("Agg")
+matplotlib.use("Agg") # Aktiviert einen Backend-Modus ohne GUI-Fenster.
 import matplotlib.pyplot as plt
 
 API_URL = os.environ.get("API_URL", "http://localhost:8000")
@@ -22,7 +22,9 @@ st.set_page_config(
     layout="wide",
 )
 
-# ─── Style ────────────────────────────────────────────────────────────────────
+#**********************************************************
+#                   App Style
+#**********************************************************
 
 st.markdown("""
 <style>
@@ -37,7 +39,9 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# ─── Sidebar — Input Form ─────────────────────────────────────────────────────
+#**********************************************************
+#                   Sidebar
+#**********************************************************
 
 with st.sidebar:
     st.title("💻 Laptop-Specs")
@@ -86,7 +90,9 @@ with st.sidebar:
     st.markdown("---")
     predict_btn = st.button("Preis vorhersagen", type="primary", use_container_width=True)
 
-# ─── Main Area ────────────────────────────────────────────────────────────────
+#**********************************************************
+#                   Main Area
+#**********************************************************
 
 st.title("Laptop-Preisvorhersage")
 st.markdown("*End-to-End ML Pipeline · MLflow · SHAP Explainability*")
@@ -164,8 +170,8 @@ with tab_predict:
                     display_cols = [c for c in ["rmse", "mae", "r2", "mape"] if c in metrics_df.columns]
                     df_show = pd.concat([df_runs[["run_name"]], metrics_df[display_cols]], axis=1)
                     df_show.columns = ["Modell"] + [c.upper() for c in display_cols]
-                    st.dataframe(df_show.style.highlight_max(subset=["R2"], color="#0F3460")
-                                 .highlight_min(subset=["RMSE", "MAE"], color="#0F3460"),
+                    st.dataframe(df_show.style.highlight_max(subset=["R2"], color="#86EFAC")
+                                 .highlight_min(subset=["RMSE", "MAE"], color="#86EFAC"),
                                  use_container_width=True)
         except Exception:
             st.info("Modell-Vergleich nicht verfügbar (MLflow-Server läuft?)")
@@ -173,14 +179,9 @@ with tab_predict:
     else:
         st.info("Laptop-Specs in der Sidebar einstellen und auf **Preis vorhersagen** klicken.")
 
-        with st.expander("Wie funktioniert das?"):
+        with st.expander("Wie funktioniert die App?"):
             st.markdown("""
-            1. **Scraper** — Täglich werden Laptop-Daten von MediaMarkt gescrapt
-            2. **Feature Engineering** — CPU-Score, GPU-Tier, RAM, Speicher, Display-Features
-            3. **MLflow** — 4 Modelle (Linear, RandomForest, XGBoost, LightGBM) werden verglichen
-            4. **SHAP** — Erklärt, welche Spec wie viel zum Preis beiträgt
-            5. **FastAPI** — REST-API liefert Prognose + SHAP-Plot
-            6. **Diese App** — Streamlit-Frontend für interaktive Preisprognose
+            **BESCHREIBUNG einfügen!!!**
             """)
 
 with tab_shap:

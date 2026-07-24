@@ -12,5 +12,5 @@ claude.md
 mlruns/
 mlartifacts/
 data/processed/
-README.md
+README_de.md
 Makefile

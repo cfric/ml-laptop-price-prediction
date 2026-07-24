@@ -15,8 +15,14 @@ from sklearn.base import BaseEstimator, TransformerMixin
 PROCESSED_DIR = Path(__file__).parent.parent / "data" / "processed"
 PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
 
-# ─── CPU scoring ─────────────────────────────────────────────────────────────
 
+
+#******************************************************************************
+#                     Variable Definition: Laptop
+#******************************************************************************
+
+
+#*************************** CPU scoring **************************************
 CPU_PATTERNS = [
     # Intel
     (r"core\s*i9|i9[-\s]", 9.0),
@@ -43,8 +49,7 @@ CPU_PATTERNS = [
     (r"snapdragon\s*x\b", 6.5),
 ]
 
-# ─── GPU scoring ──────────────────────────────────────────────────────────────
-
+#*************************** GPU scoring **************************************
 GPU_PATTERNS = [
     # NVIDIA high
     (r"rtx\s*4090", 10.0),
@@ -69,6 +74,16 @@ GPU_PATTERNS = [
     (r"iris\s*xe|uhd|radeon\s*\d{3}[^m]|mali|apple\s*m", 1.5),
 ]
 
+#*************************** Laptop Brands ************************************
+KNOWN_BRANDS = [
+    "apple", "lenovo", "hp", "dell", "asus", "acer",
+    "microsoft", "samsung", "msi", "lg",
+]
+
+
+#******************************************************************************
+#                    Internal Functions
+#******************************************************************************
 
 def _score_cpu(raw: str) -> float:
     if not isinstance(raw, str):
@@ -144,11 +159,9 @@ def _encode_os(val: str) -> int:
     return 0  # Other / no OS
 
 
-KNOWN_BRANDS = [
-    "apple", "lenovo", "hp", "dell", "asus", "acer",
-    "microsoft", "samsung", "msi", "lg",
-]
-
+#******************************************************************************
+#                     Class: Feature Engineering
+#******************************************************************************
 
 class LaptopFeatureEngineer(BaseEstimator, TransformerMixin):
     """

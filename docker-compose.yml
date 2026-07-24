@@ -1,5 +1,16 @@
 services:
 
+  train:
+    profiles: ["train"]
+    build: .
+    command: python -m src.train
+    volumes:
+      - ./data:/app/data
+      - ./mlruns:/app/mlruns
+    environment:
+      - MLFLOW_TRACKING_URI=file:///app/mlruns
+      - PYTHONPATH=/app
+
   api:
     build: .
     ports:

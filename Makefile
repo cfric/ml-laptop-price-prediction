@@ -22,6 +22,7 @@ help:
 	@echo "  make scrape-nbb      Run NBB scraper (10 pages, with detail pages)"
 	@echo "  make scrape-nbb-fast Run NBB scraper (10 pages, listing-only, faster)"
 	@echo "  make scrape-mm       Run MediaMarkt scraper"
+	@echo "  make docker-train     Train models inside Docker container"
 	@echo "  make docker-up    Build and start full stack via Docker Compose"
 	@echo "  make docker-down  Stop Docker Compose stack"
 	@echo "  make clean        Remove generated artifacts"
@@ -81,6 +82,10 @@ scrape-mm:
 scrape: scrape-nbb
 
 # ─── Docker ───────────────────────────────────────────────────────────────────
+
+.PHONY: docker-train
+docker-train:
+	$(COMPOSE) --profile train run --rm train
 
 .PHONY: docker-up
 docker-up:

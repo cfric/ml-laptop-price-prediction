@@ -1,5 +1,5 @@
-# Runtime dependencies only — used by api/ app/ src/
-# Training (optuna) and scraping (playwright, bs4, lxml) are excluded
+# Runtime dependencies — used by api/ app/ src/ and the train service
+# Scraping (playwright, bs4, lxml) is excluded
 
 # Data
 pandas==2.2.3
@@ -13,6 +13,7 @@ shap==0.46.0
 
 # Experiment Tracking
 mlflow==2.19.0
+optuna==4.1.0
 
 # API
 fastapi==0.115.6
