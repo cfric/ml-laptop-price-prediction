@@ -8,10 +8,9 @@
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED)
 
 
-This ML project is an end-to-end ML pipeline for laptop price prediction. The primary focus at this stage is on building a production-ready ML application. The implemented workflow starts with data preparation and ends with the deployment of an interactive laptop price prediction app.
-The data collection step via web scraping has not yet been implemented but is planned for the future. Currently, synthetically generated laptop data is used for price prediction.
+This ML project is an end-to-end ML pipeline for laptop price prediction. The workflow uses the prepared, versioned dataset `data/processed/laptop_price_features.csv` and ends with the deployment of an interactive laptop price prediction app.
 
-The ML workflow is structured as follows: First, laptop product specifications are collected or generated via web scraping (not yet implemented — synthetic data is currently used). The data is then preprocessed and four regression models (LinearRegression, RandomForest, XGBoost and LightGBM) 
+The ML workflow is structured as follows: The prepared laptop features are one-hot encoded where categorical and passed through where numeric or boolean. Four regression models (LinearRegression, RandomForest, XGBoost and LightGBM)
 are trained. For XGBoost and LightGBM algorithm a Optuna-Hyperparameter-Tuning is performed. Hyperparameter tuning for RandomForst is currently not implemented, will be realized in the future.
 For LinearRegression there is no need to perform hyperparameter tuning, because coefficients are calculated analytically. The best-performing model is registered for use in the production environment. The entire workflow is documented using MLflow. A Streamlit dashboard for interactive price prediction is served via a FastAPI backend. In addition to price prediction, the dashboard uses SHAP to explain the influence of individual features on the model's output.
 
@@ -24,7 +23,7 @@ The ML workflow consists of 5 steps:
 ┌───────────────────────────────────────────────────────┐
 │        Data Collection                                │
 │  scraper.py  (Playwright) --> NOT YET implemented     │
-│  generate_dataset.py                                  │
+│  laptop_price_features.csv                            │
 └───────────────┬───────────────────────────────────────┘
                 │
                 ▼
@@ -52,7 +51,7 @@ The ML workflow consists of 5 steps:
                            ▼
               ┌────────────────────────┐
               │   Streamlit Frontend   │
-              │   Price Forecast + CI  │
+              │   Price Forecast       │
               │   SHAP Analysis        │
               └────────────────────────┘
 ```
@@ -179,8 +178,27 @@ make api           # start FastAPI  →  http://localhost:8000
 make app           # start Streamlit  →  http://localhost:8501
 make mlflow        # start MLflow UI  →  http://localhost:5000
 make test          # run test suite
+make lint          # run Ruff lint and format checks
+make typecheck     # run Mypy
 make clean         # delete generated files (models, logs, MLflow data)
 ```
+
+### Notebook Pipeline
+
+The reproducible end-to-end pipeline is available at
+`notebooks/laptop_price_pipeline.py`. It uses `# %%` cells and can be run
+cell by cell in VS Code with the Jupyter extension. It covers CSV loading and
+validation, EDA plots, the data split, Optuna, all four models, MLflow,
+SHAP, diagnostics, and saving/registering the best model.
+
+Optionally convert it to a regular `.ipynb` file with Jupytext:
+
+```bash
+jupytext --to notebook notebooks/laptop_price_pipeline.py
+```
+
+The complete function reference for the notebook pipeline is available in
+`docs/NOTEBOOK_PIPELINE.md`.
 
 ---
 
@@ -325,7 +343,7 @@ Stop that process or press **Ctrl + C** in the relevant terminal to stop the ser
 
 ## Model Results
 
-As mentioned in the introduction, synthetically generated laptop data is currently used for model training (real scraped data from online retailers is planned for the future). The dataset consists of 600 synthetic laptop records split 80/20 into training and test sets. The table below shows an overview of the trained models and their evaluation metrics:
+The prepared dataset is used for model training and split 80/20 into training and test sets. The table below shows an overview of the trained models and their evaluation metrics:
 
 
 | Model | R² | RMSE | MAE | MAPE | CV-R² |
@@ -335,7 +353,7 @@ As mentioned in the introduction, synthetically generated laptop data is current
 | XGBoost (Optuna) | 0.772 | €152 | €123 | 7.9 % | 0.829 |
 | RandomForest | 0.729 | €165 | €128 | 8.4 % | 0.828 |
 
-> **Note:** LinearRegression leads because the synthetic dataset was intentionally generated with a linear relationship. With real scraped data, tree-based models (LightGBM, XGBoost) are expected to outperform it — MLflow tracking makes this comparison immediately reproducible after a data update.
+> **Note:** The values in this table are historical example metrics. Run `python -m src.train` to reproduce metrics for the current prepared dataset.
 
 The best model is automatically registered as `LaptopPriceModel@Production` in the MLflow Model Registry.
 
@@ -343,19 +361,17 @@ The best model is automatically registered as `LaptopPriceModel@Production` in t
 
 ## Feature Engineering
 
-`LaptopFeatureEngineer` is sklearn-compatible (`fit` / `transform`) and generates 19 features:
+`LaptopFeatureEngineer` is sklearn-compatible (`fit` / `transform`). Numeric and boolean prepared fields are passed through; categorical prepared fields use one-hot encoding with an explicit `Unbekannt/Sonstige` fallback for unknown product families. The complete decision record is in `docs/FEATURES_UND_ARCHITEKTUR.md`.
 
 | Feature | Type | Description |
 |---|---|---|
-| `cpu_score` | Numeric | Regex-based CPU tier (i3 → 3.0 … M3 Pro → 9.0) |
-| `gpu_score` | Numeric | GPU tier (integrated → 1.5 … RTX 4080 → 9.5) |
-| `ram_gb` | Numeric | RAM in GB |
-| `storage_gb` | Numeric | Storage capacity in GB |
-| `display_inch` | Numeric | Display size in inches |
-| `total_pixels` | Numeric | Width × height parsed from resolution string |
-| `os_code` | Ordinal | Windows → 1, macOS → 2, Linux → 3, No OS → 0 |
-| `is_ssd` | Binary | 1 if SSD, else 0 |
-| `brand_*` | One-Hot | Top-10 brands (Apple, Lenovo, HP, Dell, …) |
+| `inches`, `ram_gb`, `cpu_speed_ghz` | Numeric | Size, memory and CPU speed from the prepared dataset |
+| `display_pixels`, `display_ppi` | Numeric | Display resolution and pixel density |
+| `storage_capacity_gb`, `ssd_capacity_gb`, `hdd_capacity_gb` | Numeric | Total and technology-specific storage capacities |
+| `company`, `type_name`, `product_family` | One-Hot | Manufacturer, device type and model family |
+| `cpu_family`, `gpu_family` | One-Hot | Processor and graphics classes |
+| `operating_system`, `storage_type`, `resolution_class` | One-Hot | Platform, storage technology and display class |
+| `has_touchscreen`, `has_ips`, `has_retina`, `has_dedicated_gpu` | Binary | Prepared hardware/display flags |
 
 ---
 
@@ -367,16 +383,26 @@ The best model is automatically registered as `LaptopPriceModel@Production` in t
 curl -X POST http://localhost:8000/predict \
   -H "Content-Type: application/json" \
   -d '{
-    "brand":        "Lenovo",
-    "cpu":          "Intel Core i7-13700H",
-    "gpu":          "NVIDIA RTX 4060",
-    "ram_gb":       16,
-    "storage_gb":   512,
+    "inches": 15.6,
+    "ram_gb": 16,
+    "cpu_speed_ghz": 2.5,
+    "display_pixels": 2073600,
+    "display_ppi": 141.2,
+    "storage_capacity_gb": 512,
+    "ssd_capacity_gb": 512,
+    "hdd_capacity_gb": 0,
+    "company": "Dell",
+    "type_name": "Notebook",
+    "product_family": "Inspiron",
+    "cpu_family": "Core i5",
+    "gpu_family": "Integrated Intel",
+    "operating_system": "Windows 10",
     "storage_type": "SSD",
-    "display_inch": 15.6,
-    "resolution":   "1920x1080",
-    "os":           "Windows 11 Home",
-    "weight_kg":    1.8
+    "resolution_class": "Full HD",
+    "has_touchscreen": false,
+    "has_ips": true,
+    "has_retina": false,
+    "has_dedicated_gpu": false
   }'
 ```
 
@@ -385,7 +411,6 @@ curl -X POST http://localhost:8000/predict \
 ```json
 {
   "predicted_price": 1644.32,
-  "confidence_interval": [1479.89, 1808.75],
   "shap_values": {
     "cpu_score": 554.3,
     "gpu_score": 507.2,
@@ -414,16 +439,8 @@ Interactive documentation: [http://localhost:8000/docs](http://localhost:8000/do
 
 The project supports two approaches to data collection:
 
-**Synthetic data (default):**
-```bash
-python -m scraper.generate_dataset --n 600
-```
-Generates a realistic but artificially created dataset — sufficient for demonstrating the full pipeline.
-
-**Web scraping:**
-
-A web scraping process for collecting real laptop data has not yet been implemented.
-It is planned to implement this in the future. It will also be executable via Makefile commands, as shown below:
+**Prepared data (default):**
+The training command reads `data/processed/laptop_price_features.csv` by default. A web scraping process for collecting new data has not yet been implemented.
 ```bash
 # Connectivity test
 make scrape-check
@@ -441,11 +458,10 @@ make scrape        # full: listing + detail pages
 ```
 projekt_01_preisvorhersage/
 ├── scraper/
-│   ├── generate_dataset.py                     # Synthetic dataset generator
-│   └── scraper.py --> NOT YET implemented      # notebooksbilliger.de, geizhals.de, etc.
+│   └── config.py                               # Scraper configuration for future ingestion
 ├── data/
 │   └── raw/
-│       └── laptops_synthetic_2026-06-15.csv    # generated by generate_dataset.py
+│       └── laptop_price_features.csv            # versioned prepared dataset
 ├── src/
 │   ├── features.py        # LaptopFeatureEngineer
 │   ├── train.py           # MLflow experiment (4 models + Optuna)

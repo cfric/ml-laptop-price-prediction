@@ -5,11 +5,14 @@ Usage: python -m src.train [--data PATH] [--test-size 0.2] [--trials N]
 
 import argparse
 import logging
+import re
 import warnings
 from pathlib import Path
+from typing import Any
 
 import joblib
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import mlflow
@@ -17,15 +20,26 @@ import mlflow.sklearn
 import numpy as np
 import optuna
 import pandas as pd
+from lightgbm import LGBMRegressor
+from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import LinearRegression
-from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
-from sklearn.model_selection import train_test_split, cross_val_score
-from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+from sklearn.metrics import (
+    mean_absolute_error,
+    mean_squared_error,
+    median_absolute_error,
+    r2_score,
+)
+from sklearn.model_selection import cross_val_score, cross_validate, train_test_split
 from sklearn.pipeline import Pipeline
 from xgboost import XGBRegressor
-from lightgbm import LGBMRegressor
 
-from src.features import LaptopFeatureEngineer, PROCESSED_DIR
+from src.features import (
+    PREPARED_DATA_PATH,
+    PROCESSED_DIR,
+    TARGET_COLUMN,
+    LaptopFeatureEngineer,
+    validate_feature_columns,
+)
 from src.shap_analysis import SHAPAnalyzer
 
 warnings.filterwarnings("ignore")
@@ -35,32 +49,71 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)-8s  %(
 log = logging.getLogger(__name__)
 
 EXPERIMENT_NAME = "laptop_price_prediction"
-REGISTRY_NAME   = "LaptopPriceModel"
-RAW_DIR = Path(__file__).parent.parent / "data" / "raw"
+REGISTRY_NAME = "LaptopPriceModel"
 
 
-#**********************************************************
+# **********************************************************
 #                  Metrics
-#**********************************************************
+# **********************************************************
+
 
 def _mape(y_true, y_pred) -> float:
     mask = y_true != 0
     return float(np.mean(np.abs((y_true[mask] - y_pred[mask]) / y_true[mask])) * 100)
 
 
-def compute_metrics(y_true, y_pred) -> dict:
+def compute_metrics(y_true: Any, y_pred: Any) -> dict[str, float]:
+    absolute_errors = np.abs(np.asarray(y_true) - np.asarray(y_pred))
     rmse = float(np.sqrt(mean_squared_error(y_true, y_pred)))
     return {
-        "rmse":  rmse,
-        "mae":   float(mean_absolute_error(y_true, y_pred)),
-        "r2":    float(r2_score(y_true, y_pred)),
-        "mape":  _mape(np.array(y_true), np.array(y_pred)),
+        "rmse": float(rmse),
+        "mae": float(mean_absolute_error(y_true, y_pred)),
+        "median_absolute_error": float(median_absolute_error(y_true, y_pred)),
+        "p90_absolute_error": float(np.percentile(absolute_errors, 90)),
+        "r2": float(r2_score(y_true, y_pred)),
+        "mape": _mape(np.array(y_true), np.array(y_pred)),
     }
 
 
-#**********************************************************
+def compute_slice_metrics(df: pd.DataFrame, y_true: Any, y_pred: Any) -> dict[str, float]:
+    """Calculate MAE/RMSE and support for useful test-set slices."""
+    y_true_array = np.asarray(y_true)
+    y_pred_array = np.asarray(y_pred)
+    slices: dict[str, np.ndarray] = {
+        "price_under_500": y_true_array < 500,
+        "price_500_1500": (y_true_array >= 500) & (y_true_array < 1500),
+        "price_over_1500": y_true_array >= 1500,
+    }
+    for column in ("company", "type_name"):
+        for value in sorted(df[column].dropna().astype(str).unique()):
+            slug = re.sub(r"[^a-z0-9]+", "_", value.lower()).strip("_")
+            slices[f"{column}_{slug}"] = df[column].astype(str).eq(value).to_numpy()
+
+    metrics: dict[str, float] = {}
+    for name, mask in slices.items():
+        if int(mask.sum()) < 5:
+            continue
+        metrics[f"slice_{name}_mae"] = float(
+            mean_absolute_error(y_true_array[mask], y_pred_array[mask])
+        )
+        metrics[f"slice_{name}_rmse"] = float(
+            np.sqrt(mean_squared_error(y_true_array[mask], y_pred_array[mask]))
+        )
+        metrics[f"slice_{name}_n"] = float(mask.sum())
+        log.info(
+            "Slice %-30s n=%d MAE=%.1f RMSE=%.1f",
+            name,
+            int(mask.sum()),
+            metrics[f"slice_{name}_mae"],
+            metrics[f"slice_{name}_rmse"],
+        )
+    return metrics
+
+
+# **********************************************************
 #                   Plots
-#**********************************************************
+# **********************************************************
+
 
 def _feature_importance_plot(model, feature_names: list[str], run_name: str) -> str:
     path = str(PROCESSED_DIR / f"feat_importance_{run_name}.png")
@@ -97,87 +150,119 @@ def _pred_vs_actual_plot(y_true, y_pred, run_name: str) -> str:
     return path
 
 
-#**********************************************************
+# **********************************************************
 #                  Hyperparameter Tuning (Optuna)
-#**********************************************************
+# **********************************************************
+
 
 def _tune_xgboost(df_train: pd.DataFrame, y_train, n_trials: int = 30) -> dict:
     def objective(trial):
         params = {
-            "n_estimators":      trial.suggest_int("n_estimators", 200, 800),
-            "max_depth":         trial.suggest_int("max_depth", 3, 10),
-            "learning_rate":     trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
-            "subsample":         trial.suggest_float("subsample", 0.6, 1.0),
-            "colsample_bytree":  trial.suggest_float("colsample_bytree", 0.6, 1.0),
-            "min_child_weight":  trial.suggest_int("min_child_weight", 1, 10),
-            "gamma":             trial.suggest_float("gamma", 0.0, 1.0),
+            "n_estimators": trial.suggest_int("n_estimators", 200, 800),
+            "max_depth": trial.suggest_int("max_depth", 3, 10),
+            "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
+            "subsample": trial.suggest_float("subsample", 0.6, 1.0),
+            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.6, 1.0),
+            "min_child_weight": trial.suggest_int("min_child_weight", 1, 10),
+            "gamma": trial.suggest_float("gamma", 0.0, 1.0),
             "random_state": 42,
             "verbosity": 0,
         }
-        pipeline = Pipeline([
-            ("features", LaptopFeatureEngineer()),
-            ("model", XGBRegressor(**params)),
-        ])
-        scores = cross_val_score(pipeline, df_train, y_train, cv=5, scoring="r2", n_jobs=-1)
-        return scores.mean()
+        pipeline = Pipeline(
+            [
+                ("features", LaptopFeatureEngineer()),
+                ("model", XGBRegressor(**params)),
+            ]
+        )
+        scores = cross_val_score(
+            pipeline,
+            df_train,
+            y_train,
+            cv=5,
+            scoring="neg_mean_absolute_error",
+            n_jobs=-1,
+        )
+        return float(-scores.mean())
 
-    study = optuna.create_study(direction="maximize", study_name="xgboost_tuning")
+    study = optuna.create_study(direction="minimize", study_name="xgboost_tuning")
     study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
-    log.info("XGBoost best CV-R²=%.4f  params=%s", study.best_value, study.best_params)
+    log.info("XGBoost best CV-MAE=%.2f  params=%s", study.best_value, study.best_params)
     return study.best_params
 
 
 def _tune_lightgbm(df_train: pd.DataFrame, y_train, n_trials: int = 30) -> dict:
     def objective(trial):
         params = {
-            "n_estimators":    trial.suggest_int("n_estimators", 200, 800),
-            "num_leaves":      trial.suggest_int("num_leaves", 20, 150),
-            "learning_rate":   trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
-            "subsample":       trial.suggest_float("subsample", 0.6, 1.0),
-            "colsample_bytree":trial.suggest_float("colsample_bytree", 0.6, 1.0),
-            "min_child_samples":trial.suggest_int("min_child_samples", 5, 50),
-            "reg_alpha":       trial.suggest_float("reg_alpha", 1e-8, 10.0, log=True),
-            "reg_lambda":      trial.suggest_float("reg_lambda", 1e-8, 10.0, log=True),
+            "n_estimators": trial.suggest_int("n_estimators", 200, 800),
+            "num_leaves": trial.suggest_int("num_leaves", 20, 150),
+            "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
+            "subsample": trial.suggest_float("subsample", 0.6, 1.0),
+            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.6, 1.0),
+            "min_child_samples": trial.suggest_int("min_child_samples", 5, 50),
+            "reg_alpha": trial.suggest_float("reg_alpha", 1e-8, 10.0, log=True),
+            "reg_lambda": trial.suggest_float("reg_lambda", 1e-8, 10.0, log=True),
             "random_state": 42,
             "verbose": -1,
         }
-        pipeline = Pipeline([
-            ("features", LaptopFeatureEngineer()),
-            ("model", LGBMRegressor(**params)),
-        ])
-        scores = cross_val_score(pipeline, df_train, y_train, cv=5, scoring="r2", n_jobs=-1)
-        return scores.mean()
+        pipeline = Pipeline(
+            [
+                ("features", LaptopFeatureEngineer()),
+                ("model", LGBMRegressor(**params)),
+            ]
+        )
+        scores = cross_val_score(
+            pipeline,
+            df_train,
+            y_train,
+            cv=5,
+            scoring="neg_mean_absolute_error",
+            n_jobs=-1,
+        )
+        return float(-scores.mean())
 
-    study = optuna.create_study(direction="maximize", study_name="lightgbm_tuning")
+    study = optuna.create_study(direction="minimize", study_name="lightgbm_tuning")
     study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
-    log.info("LightGBM best CV-R²=%.4f  params=%s", study.best_value, study.best_params)
+    log.info("LightGBM best CV-MAE=%.2f  params=%s", study.best_value, study.best_params)
     return study.best_params
 
 
-#**********************************************************
+# **********************************************************
 #                   Train Single Model
-#**********************************************************
+# **********************************************************
+
 
 def train_model(
     pipeline: Pipeline,
     run_name: str,
-    df_train: pd.DataFrame, df_test: pd.DataFrame, y_train, y_test,
+    df_train: pd.DataFrame,
+    df_test: pd.DataFrame,
+    y_train,
+    y_test,
     params: dict,
 ) -> tuple[dict, str, Pipeline]:
-
     with mlflow.start_run(run_name=run_name):
         pipeline.fit(df_train, y_train)
         y_pred = pipeline.predict(df_test)
 
         feature_names = pipeline.named_steps["features"].feature_names_
-        model         = pipeline.named_steps["model"]
+        model = pipeline.named_steps["model"]
 
         metrics = compute_metrics(y_test, y_pred)
 
-        # Cross-validation (CV): the transformer is fitted separately on the training data in each fold
-        cv_scores = cross_val_score(pipeline, df_train, y_train, cv=5, scoring="r2")
-        metrics["cv_r2_mean"] = float(cv_scores.mean())
-        metrics["cv_r2_std"]  = float(cv_scores.std())
+        # Cross-validation (CV): fit the transformer separately in every fold.
+        cv_scores = cross_validate(
+            pipeline,
+            df_train,
+            y_train,
+            cv=5,
+            scoring={"r2": "r2", "mae": "neg_mean_absolute_error"},
+        )
+        cv_r2 = cv_scores["test_r2"]
+        cv_mae = -cv_scores["test_mae"]
+        metrics["cv_r2_mean"] = float(cv_r2.mean())
+        metrics["cv_r2_std"] = float(cv_r2.std())
+        metrics["cv_mae_mean"] = float(cv_mae.mean())
+        metrics["cv_mae_std"] = float(cv_mae.std())
 
         # Log to MLflow
         mlflow.log_params({**params, "n_features": len(feature_names), "n_train": len(df_train)})
@@ -193,62 +278,44 @@ def train_model(
 
         # Gesamte Pipeline in MLflow speichern
         mlflow.sklearn.log_model(pipeline, artifact_path="model")
-        run_id = mlflow.active_run().info.run_id
+        active_run = mlflow.active_run()
+        if active_run is None:
+            raise RuntimeError("MLflow run was unexpectedly closed before model logging.")
+        run_id = active_run.info.run_id
 
-        log.info("  %-22s  RMSE=%.1f  MAE=%.1f  R²=%.3f  MAPE=%.1f%%",
-                 run_name, metrics["rmse"], metrics["mae"], metrics["r2"], metrics["mape"])
+        log.info(
+            "  %-22s  MAE=%.1f  RMSE=%.1f  R²=%.3f  MAPE=%.1f%%",
+            run_name,
+            metrics["mae"],
+            metrics["rmse"],
+            metrics["r2"],
+            metrics["mape"],
+        )
         return metrics, run_id, pipeline
 
 
-#**********************************************************
-#        Quantile Model (for confidence interval)
-#**********************************************************
-
-def train_quantile_models(df_train: pd.DataFrame, y_train) -> tuple:
-    """Trainiert 10%- und 90%-Quantil-Modelle als Pipelines für Konfidenzintervalle."""
-    common = dict(n_estimators=200, max_depth=4, learning_rate=0.05,
-                  subsample=0.8, random_state=42)
-
-    log.info("Training Quantile-Modelle (α=0.10 / α=0.90) …")
-    q_low  = Pipeline([
-        ("features", LaptopFeatureEngineer()),
-        ("model", GradientBoostingRegressor(loss="quantile", alpha=0.10, **common)),
-    ])
-    q_high = Pipeline([
-        ("features", LaptopFeatureEngineer()),
-        ("model", GradientBoostingRegressor(loss="quantile", alpha=0.90, **common)),
-    ])
-    q_low.fit(df_train, y_train)
-    q_high.fit(df_train, y_train)
-
-    joblib.dump(q_low,  PROCESSED_DIR / "quantile_low.pkl")
-    joblib.dump(q_high, PROCESSED_DIR / "quantile_high.pkl")
-    log.info("Quantile-Modelle gespeichert → %s", PROCESSED_DIR)
-    return q_low, q_high
-
-#**********************************************************
+# **********************************************************
 #                 Main training loop
-#**********************************************************
+# **********************************************************
+
 
 def run_experiment(data_path: Path, test_size: float = 0.2, n_trials: int = 30) -> str:
     # Load data
     df = pd.read_csv(data_path)
     log.info("Loaded %d rows from %s", len(df), data_path)
 
-    # Drop rows without price
-    df = df.dropna(subset=["price"])
-    df = df[df["price"] > 100]   # sanity filter
+    # Drop rows without the target value
+    validate_feature_columns(df.columns)
+    df = df.dropna(subset=[TARGET_COLUMN])
+    df = df[df[TARGET_COLUMN] > 100]  # sanity filter
     log.info("After cleaning: %d rows", len(df))
 
-    y = df["price"].values
+    y = df[TARGET_COLUMN].values
 
     # Split on raw DataFrame — NO Preprocessing-Leakage
     df_train, df_test, y_train, y_test = train_test_split(
         df, y, test_size=test_size, random_state=42
     )
-
-    # Quantile-Model for confidence interval
-    train_quantile_models(df_train, y_train)
 
     # Experiment setup
     mlflow.set_experiment(EXPERIMENT_NAME)
@@ -256,7 +323,7 @@ def run_experiment(data_path: Path, test_size: float = 0.2, n_trials: int = 30) 
 
     # Optuna Tuning — runs on raw DataFrame with Pipeline-CV
     log.info("Starte Optuna-Tuning (%d Trials je Modell) …", n_trials)
-    xgb_params  = _tune_xgboost(df_train, y_train, n_trials=n_trials)
+    xgb_params = _tune_xgboost(df_train, y_train, n_trials=n_trials)
     lgbm_params = _tune_lightgbm(df_train, y_train, n_trials=n_trials)
 
     pipelines = [
@@ -266,21 +333,31 @@ def run_experiment(data_path: Path, test_size: float = 0.2, n_trials: int = 30) 
             {},
         ),
         (
-            Pipeline([("features", LaptopFeatureEngineer()),
-                      ("model", RandomForestRegressor(n_estimators=300, max_depth=None,
-                                                      random_state=42, n_jobs=-1))]),
+            Pipeline(
+                [
+                    ("features", LaptopFeatureEngineer()),
+                    (
+                        "model",
+                        RandomForestRegressor(
+                            n_estimators=300, max_depth=None, random_state=42, n_jobs=-1
+                        ),
+                    ),
+                ]
+            ),
             "RandomForest",
             {"n_estimators": 300, "max_depth": "None"},
         ),
         (
-            Pipeline([("features", LaptopFeatureEngineer()),
-                      ("model", XGBRegressor(**xgb_params))]),
+            Pipeline(
+                [("features", LaptopFeatureEngineer()), ("model", XGBRegressor(**xgb_params))]
+            ),
             "XGBoost_Tuned",
             xgb_params,
         ),
         (
-            Pipeline([("features", LaptopFeatureEngineer()),
-                      ("model", LGBMRegressor(**lgbm_params))]),
+            Pipeline(
+                [("features", LaptopFeatureEngineer()), ("model", LGBMRegressor(**lgbm_params))]
+            ),
             "LightGBM_Tuned",
             lgbm_params,
         ),
@@ -290,14 +367,29 @@ def run_experiment(data_path: Path, test_size: float = 0.2, n_trials: int = 30) 
     for pipeline, name, params in pipelines:
         log.info("Training %s …", name)
         metrics, run_id, fitted_pipeline = train_model(
-            pipeline, name, df_train, df_test, y_train, y_test, params,
+            pipeline,
+            name,
+            df_train,
+            df_test,
+            y_train,
+            y_test,
+            params,
         )
         results.append((name, metrics, run_id, fitted_pipeline))
 
     # Best model → MLflow Registry
-    best = max(results, key=lambda r: r[1]["r2"])
+    best = min(results, key=lambda r: r[1]["cv_mae_mean"])
     best_name, best_metrics, best_run_id, best_pipeline = best
-    log.info("Best model: %s  (R²=%.3f)", best_name, best_metrics["r2"])
+    log.info(
+        "Best model by CV-MAE: %s  (CV-MAE=%.1f €  Test-MAE=%.1f €  R²=%.3f)",
+        best_name,
+        best_metrics["cv_mae_mean"],
+        best_metrics["mae"],
+        best_metrics["r2"],
+    )
+
+    best_predictions = best_pipeline.predict(df_test)
+    slice_metrics = compute_slice_metrics(df_test, y_test, best_predictions)
 
     model_uri = f"runs:/{best_run_id}/model"
     mv = mlflow.register_model(model_uri=model_uri, name=REGISTRY_NAME)
@@ -314,54 +406,54 @@ def run_experiment(data_path: Path, test_size: float = 0.2, n_trials: int = 30) 
 
     # SHAP summary- und bar-plot for training data
     log.info("Generiere SHAP Summary-Plots …")
-    model         = best_pipeline.named_steps["model"]
+    model = best_pipeline.named_steps["model"]
     feature_names = best_pipeline.named_steps["features"].feature_names_
-    X_train_t     = best_pipeline.named_steps["features"].transform(df_train)
-    background    = X_train_t[:50]
-    analyzer      = SHAPAnalyzer(model, feature_names, background)
+    X_train_t = best_pipeline.named_steps["features"].transform(df_train)
+    background = X_train_t[:50]
+    analyzer = SHAPAnalyzer(model, feature_names, background)
 
     summary_b64 = analyzer.summary_plot_base64(X_train_t)
-    bar_b64     = analyzer.bar_plot_base64(X_train_t)
+    bar_b64 = analyzer.bar_plot_base64(X_train_t)
 
     summary_path = str(PROCESSED_DIR / "shap_summary.png")
-    bar_path     = str(PROCESSED_DIR / "shap_bar.png")
+    bar_path = str(PROCESSED_DIR / "shap_bar.png")
 
-    import base64, io
+    import base64
+
     with open(summary_path, "wb") as f:
         f.write(base64.b64decode(summary_b64))
     with open(bar_path, "wb") as f:
         f.write(base64.b64decode(bar_b64))
 
     with mlflow.start_run(run_id=best_run_id):
+        mlflow.log_metrics(slice_metrics)
         mlflow.log_artifact(summary_path, "shap")
-        mlflow.log_artifact(bar_path,     "shap")
+        mlflow.log_artifact(bar_path, "shap")
     log.info("SHAP-Plots gespeichert → %s", PROCESSED_DIR)
 
     return best_run_id
 
 
-#**********************************************************
+# **********************************************************
 #                          CLI
-#**********************************************************
+# **********************************************************
+
 
 def main():
     parser = argparse.ArgumentParser(description="Train laptop price models with MLflow")
-    parser.add_argument("--data", type=str, default=None,
-                        help="Path to scraped CSV (default: newest file in data/raw/)")
+    parser.add_argument(
+        "--data",
+        type=str,
+        default=str(PREPARED_DATA_PATH),
+        help="Path to prepared feature CSV (default: data/processed/laptop_price_features.csv)",
+    )
     parser.add_argument("--test-size", type=float, default=0.2)
-    parser.add_argument("--trials", type=int, default=30,
-                        help="Anzahl Optuna-Trials je Modell (default: 30)")
+    parser.add_argument(
+        "--trials", type=int, default=30, help="Anzahl Optuna-Trials je Modell (default: 30)"
+    )
     args = parser.parse_args()
 
-    if args.data:
-        data_path = Path(args.data)
-    else:
-        raw_dir = Path(__file__).parent.parent / "data" / "raw"
-        csvs = [p for p in sorted(raw_dir.glob("*.csv")) if p.stat().st_size > 1024]
-        if not csvs:
-            raise FileNotFoundError(f"No non-empty CSV found in {raw_dir}. Run the scraper first.")
-        data_path = csvs[-1]
-        log.info("Auto-selected: %s", data_path)
+    data_path = Path(args.data)
 
     run_experiment(data_path, test_size=args.test_size, n_trials=args.trials)
 

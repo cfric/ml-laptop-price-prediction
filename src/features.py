@@ -1,237 +1,182 @@
-"""
-Feature Engineering Pipeline für Laptop-Preisdaten.
-Sklearn-kompatibel: fit() / transform() / fit_transform()
+"""Feature engineering for the prepared laptop price dataset.
+
+The prepared CSV already contains the features used by the model. Numeric and
+boolean columns are passed through; categorical columns are one-hot encoded.
 """
 
+from __future__ import annotations
+
 import json
-import re
-import warnings
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.preprocessing import OneHotEncoder
 
 PROCESSED_DIR = Path(__file__).parent.parent / "data" / "processed"
 PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+PREPARED_DATA_PATH = PROCESSED_DIR / "laptop_price_features.csv"
+
+TARGET_COLUMN = "Price_euros"
+PRODUCT_FAMILY_FALLBACK = "Unbekannt/Sonstige"
+
+NUMERIC_FEATURES = (
+    "inches",
+    "ram_gb",
+    "cpu_speed_ghz",
+    "display_pixels",
+    "display_ppi",
+    "storage_capacity_gb",
+    "ssd_capacity_gb",
+    "hdd_capacity_gb",
+)
+BOOLEAN_FEATURES = (
+    "has_touchscreen",
+    "has_ips",
+    "has_retina",
+    "has_dedicated_gpu",
+)
+CATEGORICAL_FEATURES = (
+    "company",
+    "type_name",
+    "product_family",
+    "cpu_family",
+    "gpu_family",
+    "operating_system",
+    "storage_type",
+    "resolution_class",
+)
+FEATURE_COLUMNS = NUMERIC_FEATURES + CATEGORICAL_FEATURES + BOOLEAN_FEATURES
 
 
-
-#******************************************************************************
-#                     Variable Definition: Laptop
-#******************************************************************************
-
-
-#*************************** CPU scoring **************************************
-CPU_PATTERNS = [
-    # Intel
-    (r"core\s*i9|i9[-\s]", 9.0),
-    (r"core\s*i7|i7[-\s]", 7.0),
-    (r"core\s*i5|i5[-\s]", 5.0),
-    (r"core\s*i3|i3[-\s]", 3.0),
-    (r"core\s*ultra\s*9|ultra\s*9", 9.5),
-    (r"core\s*ultra\s*7|ultra\s*7", 8.0),
-    (r"core\s*ultra\s*5|ultra\s*5", 6.0),
-    (r"pentium|celeron|n\d{4}", 1.5),
-    # AMD
-    (r"ryzen\s*9|r9[-\s]", 9.0),
-    (r"ryzen\s*7|r7[-\s]", 7.0),
-    (r"ryzen\s*5|r5[-\s]", 5.0),
-    (r"ryzen\s*3|r3[-\s]", 3.0),
-    (r"athlon", 1.5),
-    # Apple
-    (r"m[34]\s*(pro|max|ultra)", 9.5),
-    (r"m[34]\b", 8.5),
-    (r"m[12]\s*(pro|max|ultra)", 8.0),
-    (r"m[12]\b", 7.0),
-    # Qualcomm
-    (r"snapdragon\s*x\s*(elite|plus)", 8.0),
-    (r"snapdragon\s*x\b", 6.5),
-]
-
-#*************************** GPU scoring **************************************
-GPU_PATTERNS = [
-    # NVIDIA high
-    (r"rtx\s*4090", 10.0),
-    (r"rtx\s*4080", 9.5),
-    (r"rtx\s*4070", 8.5),
-    (r"rtx\s*4060", 7.5),
-    (r"rtx\s*4050", 6.5),
-    (r"rtx\s*3080", 8.0),
-    (r"rtx\s*3070", 7.0),
-    (r"rtx\s*3060", 6.0),
-    (r"rtx\s*3050", 5.0),
-    (r"gtx\s*1650|gtx\s*1660", 3.5),
-    (r"gtx\s*1[0-9]{3}", 3.0),
-    # AMD
-    (r"rx\s*7[0-9]{3}m?", 7.0),
-    (r"rx\s*6[0-9]{3}m?", 5.5),
-    (r"rx\s*5[0-9]{3}m?", 3.5),
-    # Intel Arc
-    (r"arc\s*a[5-7]", 5.0),
-    (r"arc\s*a[1-4]", 3.5),
-    # Integrated
-    (r"iris\s*xe|uhd|radeon\s*\d{3}[^m]|mali|apple\s*m", 1.5),
-]
-
-#*************************** Laptop Brands ************************************
-KNOWN_BRANDS = [
-    "apple", "lenovo", "hp", "dell", "asus", "acer",
-    "microsoft", "samsung", "msi", "lg",
-]
+def validate_feature_columns(columns: pd.Index | list[str] | tuple[str, ...]) -> None:
+    """Raise a clear error when a frame does not use the prepared schema."""
+    missing = [column for column in FEATURE_COLUMNS if column not in columns]
+    if missing:
+        raise ValueError(f"Missing prepared feature columns: {missing}")
 
 
-#******************************************************************************
-#                    Internal Functions
-#******************************************************************************
+def _as_categorical_frame(data: pd.DataFrame) -> pd.DataFrame:
+    categorical = data.loc[:, CATEGORICAL_FEATURES].copy()
+    for column in CATEGORICAL_FEATURES:
+        categorical[column] = categorical[column].fillna("Unbekannt/Sonstige").astype(str)
+    return categorical
 
-def _score_cpu(raw: str) -> float:
-    if not isinstance(raw, str):
-        return 0.0
-    text = raw.lower()
-    for pattern, score in CPU_PATTERNS:
-        if re.search(pattern, text):
-            return score
-    return 2.0  # generic / unknown
-
-
-def _score_gpu(raw: str) -> float:
-    if not isinstance(raw, str):
-        return 0.0
-    text = raw.lower()
-    for pattern, score in GPU_PATTERNS:
-        if re.search(pattern, text):
-            return score
-    return 1.0  # assume integrated if nothing matches
-
-
-def _parse_ram(val) -> float:
-    if isinstance(val, (int, float)) and not np.isnan(val):
-        return float(val)
-    if isinstance(val, str):
-        m = re.search(r"(\d+)", val)
-        if m:
-            return float(m.group(1))
-    return np.nan
-
-
-def _parse_storage(val) -> float:
-    if isinstance(val, (int, float)) and not np.isnan(val):
-        return float(val)
-    if isinstance(val, str):
-        m = re.search(r"(\d+(?:[.,]\d+)?)\s*(GB|TB)", val, re.I)
-        if m:
-            v = float(m.group(1).replace(",", "."))
-            return v * 1024 if m.group(2).upper() == "TB" else v
-    return np.nan
-
-
-def _parse_display(val) -> float:
-    if isinstance(val, (int, float)) and not np.isnan(val):
-        return float(val)
-    if isinstance(val, str):
-        m = re.search(r"(\d+[.,]\d+)", val)
-        if m:
-            return float(m.group(1).replace(",", "."))
-    return np.nan
-
-
-def _resolution_pixels(val) -> float:
-    """'1920x1080' / '2560 x 1600' → 1920*1080 = 2073600"""
-    if not isinstance(val, str):
-        return np.nan
-    m = re.search(r"(\d{3,5})\s*[x×]\s*(\d{3,5})", val, re.I)
-    if m:
-        return float(m.group(1)) * float(m.group(2))
-    return np.nan
-
-
-def _encode_os(val: str) -> int:
-    if not isinstance(val, str):
-        return 0
-    v = val.lower()
-    if "windows" in v:
-        return 1
-    if "mac" in v or "macos" in v:
-        return 2
-    if "linux" in v or "chrome" in v or "ubuntu" in v:
-        return 3
-    return 0  # Other / no OS
-
-
-#******************************************************************************
-#                     Class: Feature Engineering
-#******************************************************************************
 
 class LaptopFeatureEngineer(BaseEstimator, TransformerMixin):
-    """
-    Transform raw scraped laptop DataFrame into a numeric feature matrix.
+    """Transform prepared laptop features into a numeric model matrix.
 
-    Output features (in order):
-        cpu_score, gpu_score, ram_gb, storage_gb, display_inch,
-        total_pixels, os_code, is_ssd,
-        brand_<name> × N  (one-hot, top brands + "other")
+    ``OneHotEncoder`` is fitted on the training categories and ignores unseen
+    categories at inference time. Product families use a dedicated fallback
+    category so an unseen family is represented consistently rather than as an
+    all-zero category.
     """
 
-    def __init__(self):
-        self.brand_columns_: list[str] = []
+    def __init__(self) -> None:
+        self.encoder_: OneHotEncoder | None = None
         self.feature_names_: list[str] = []
+        self.product_family_categories_: list[str] = []
 
-    def fit(self, X: pd.DataFrame, y=None):
-        brands_in_data = X["brand"].dropna().str.lower().str.strip()
-        top_brands = [b for b in KNOWN_BRANDS if (brands_in_data == b).any()]
-        self.brand_columns_ = [f"brand_{b}" for b in top_brands] + ["brand_other"]
+    def fit(self, X: pd.DataFrame, y: Any = None) -> LaptopFeatureEngineer:
+        """Learn categorical levels from the training frame."""
+        del y
+        validate_feature_columns(X.columns)
+        categorical = _as_categorical_frame(X)
+        self.product_family_categories_ = []
 
+        categories: list[list[str]] = []
+        for column in CATEGORICAL_FEATURES:
+            values = list(pd.unique(categorical[column]))
+            if column == "product_family" and PRODUCT_FAMILY_FALLBACK not in values:
+                values.append(PRODUCT_FAMILY_FALLBACK)
+                self.product_family_categories_ = [str(value) for value in values]
+            categories.append([str(value) for value in values])
+
+        if not self.product_family_categories_:
+            self.product_family_categories_ = categories[
+                CATEGORICAL_FEATURES.index("product_family")
+            ]
+
+        self.encoder_ = OneHotEncoder(
+            categories=categories,
+            handle_unknown="ignore",
+            sparse_output=False,
+            dtype=float,
+        )
+        self.encoder_.fit(categorical)
+        encoded_names = self.encoder_.get_feature_names_out(CATEGORICAL_FEATURES)
         self.feature_names_ = [
-            "cpu_score", "gpu_score", "ram_gb", "storage_gb",
-            "display_inch", "total_pixels", "os_code", "is_ssd",
-        ] + self.brand_columns_
-
+            *NUMERIC_FEATURES,
+            *BOOLEAN_FEATURES,
+            *encoded_names.tolist(),
+        ]
         return self
 
-    def transform(self, X: pd.DataFrame, y=None) -> np.ndarray:
-        df = X.copy()
+    def transform(self, X: pd.DataFrame, y: Any = None) -> np.ndarray:
+        """Transform prepared features using the fitted categorical schema."""
+        del y
+        validate_feature_columns(X.columns)
+        if self.encoder_ is None:
+            raise RuntimeError("LaptopFeatureEngineer must be fitted before transform().")
 
-        cpu_score   = df["cpu"].apply(_score_cpu)
-        gpu_score   = df["gpu"].apply(_score_gpu)
-        ram         = df["ram_gb"].apply(_parse_ram)
-        storage     = df["storage_gb"].apply(_parse_storage)
-        display     = df["display_inch"].apply(_parse_display)
-        pixels      = df.get("resolution", pd.Series(np.nan, index=df.index)).apply(_resolution_pixels)
-        os_code     = df.get("os", pd.Series("", index=df.index)).apply(_encode_os)
-        is_ssd      = df.get("storage_type", pd.Series("", index=df.index)).apply(
-            lambda v: 1 if isinstance(v, str) and "ssd" in v.lower() else 0
+        numeric = X.loc[:, NUMERIC_FEATURES].to_numpy(dtype=float)
+        boolean = X.loc[:, BOOLEAN_FEATURES].astype(float).to_numpy()
+        categorical = _as_categorical_frame(X)
+        known_families = set(self.product_family_categories_)
+        categorical["product_family"] = categorical["product_family"].where(
+            categorical["product_family"].isin(known_families),
+            PRODUCT_FAMILY_FALLBACK,
         )
+        encoded = self.encoder_.transform(categorical)
+        return np.hstack([numeric, boolean, encoded])
 
-        base = np.column_stack([cpu_score, gpu_score, ram, storage, display, pixels, os_code, is_ssd])
+    def get_feature_names_out(self, input_features: Any = None) -> np.ndarray:
+        """Return output names using the sklearn transformer convention."""
+        del input_features
+        if not self.feature_names_:
+            raise RuntimeError("LaptopFeatureEngineer must be fitted first.")
+        return np.asarray(self.feature_names_, dtype=object)
 
-        # Brand one-hot
-        brand_lower = df["brand"].fillna("").str.lower().str.strip()
-        brand_matrix = np.zeros((len(df), len(self.brand_columns_)), dtype=float)
-        for i, col in enumerate(self.brand_columns_[:-1]):          # skip "brand_other"
-            brand_name = col.replace("brand_", "")
-            brand_matrix[:, i] = (brand_lower == brand_name).astype(float)
-        # "other" = not any known brand
-        known_mask = brand_matrix[:, :-1].sum(axis=1) > 0
-        brand_matrix[:, -1] = (~known_mask.astype(bool)).astype(float)
-
-        return np.hstack([base, brand_matrix])
-
-    def save_config(self, path: Path | None = None):
-        path = path or (PROCESSED_DIR / "feature_config.json")
+    def save_config(self, path: Path | None = None) -> None:
+        """Persist the fitted schema for inspection and reproducibility."""
+        if self.encoder_ is None:
+            raise RuntimeError("LaptopFeatureEngineer must be fitted before save_config().")
+        output_path = path or (PROCESSED_DIR / "feature_config.json")
         config = {
+            "target": TARGET_COLUMN,
+            "numeric_features": list(NUMERIC_FEATURES),
+            "boolean_features": list(BOOLEAN_FEATURES),
+            "categorical_features": list(CATEGORICAL_FEATURES),
             "feature_names": self.feature_names_,
-            "brand_columns": self.brand_columns_,
+            "categories": [category.tolist() for category in self.encoder_.categories_],
+            "product_family_fallback": PRODUCT_FAMILY_FALLBACK,
         }
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(config, f, indent=2)
+        output_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
 
     @classmethod
-    def load_config(cls, path: Path | None = None) -> "LaptopFeatureEngineer":
-        path = path or (PROCESSED_DIR / "feature_config.json")
-        with open(path, encoding="utf-8") as f:
-            config = json.load(f)
-        eng = cls()
-        eng.feature_names_ = config["feature_names"]
-        eng.brand_columns_ = config["brand_columns"]
-        return eng
+    def load_config(cls, path: Path | None = None) -> LaptopFeatureEngineer:
+        """Load a fitted categorical schema saved by :meth:`save_config`."""
+        input_path = path or (PROCESSED_DIR / "feature_config.json")
+        config = json.loads(input_path.read_text(encoding="utf-8"))
+        engineer = cls()
+        categories = config["categories"]
+        engineer.encoder_ = OneHotEncoder(
+            categories=categories,
+            handle_unknown="ignore",
+            sparse_output=False,
+            dtype=float,
+        )
+        # Fitting on one valid row initializes the sklearn encoder state.
+        engineer.encoder_.fit(
+            pd.DataFrame(
+                [[category[0] for category in categories]],
+                columns=CATEGORICAL_FEATURES,
+            )
+        )
+        engineer.feature_names_ = config["feature_names"]
+        engineer.product_family_categories_ = categories[
+            CATEGORICAL_FEATURES.index("product_family")
+        ]
+        return engineer

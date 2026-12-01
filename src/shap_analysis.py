@@ -7,6 +7,7 @@ import io
 import logging
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
@@ -17,7 +18,7 @@ log = logging.getLogger(__name__)
 
 class SHAPAnalyzer:
     def __init__(self, model, feature_names: list[str], X_background: np.ndarray):
-        self.model        = model
+        self.model = model
         self.feature_names = feature_names
 
         # Choose explainer based on model type
@@ -42,14 +43,14 @@ class SHAPAnalyzer:
 
         sv = self.explainer(x)
         shap_values = sv.values[0]
-        base_value  = float(sv.base_values[0]) if sv.base_values.ndim > 0 else float(sv.base_values)
+        base_value = float(sv.base_values[0]) if sv.base_values.ndim > 0 else float(sv.base_values)
 
         return {
-            "base_value":  base_value,
-            "prediction":  base_value + float(shap_values.sum()),
+            "base_value": base_value,
+            "prediction": base_value + float(shap_values.sum()),
             "shap_values": {
                 name: round(float(val), 4)
-                for name, val in zip(self.feature_names, shap_values)
+                for name, val in zip(self.feature_names, shap_values, strict=False)
             },
         }
 
@@ -76,8 +77,9 @@ class SHAPAnalyzer:
         """
         sv = self.explainer(X)
         fig, ax = plt.subplots(figsize=(9, 6))
-        shap.summary_plot(sv.values, X, feature_names=self.feature_names,
-                          max_display=max_display, show=False)
+        shap.summary_plot(
+            sv.values, X, feature_names=self.feature_names, max_display=max_display, show=False
+        )
         buf = io.BytesIO()
         plt.savefig(buf, format="png", dpi=130, bbox_inches="tight")
         plt.close("all")

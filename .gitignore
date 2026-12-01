@@ -19,7 +19,7 @@ __pycache__/
 
 # virtuelle Umgebungen
 .venv/
-venv/git b
+venv/
 env/
 
 # Build / Packaging
@@ -33,9 +33,10 @@ dist/
 .ipynb_checkpoints/
 
 #######################################
-# Daten (generierte Artefakte)
+# Daten und generierte Artefakte
 #######################################
-data/processed/
+data/processed/*
+!data/processed/laptop_price_features.csv
 
 #######################################
 # Modelle

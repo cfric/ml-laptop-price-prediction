@@ -1,20 +1,28 @@
-"""
-Streamlit Frontend — Laptop Price Prediction
-Start app: streamlit run app/streamlit_app.py
-"""
+"""Streamlit frontend for laptop price prediction."""
+
+from __future__ import annotations
 
 import base64
 import os
 from pathlib import Path
+from typing import Any
 
+import matplotlib
 import pandas as pd
 import requests
 import streamlit as st
-import matplotlib
-matplotlib.use("Agg") # Aktiviert einen Backend-Modus ohne GUI-Fenster.
-import matplotlib.pyplot as plt
+
+from app.prediction_card import render_prediction_card
+from src.storage import (
+    STORAGE_TYPE_HDD,
+    STORAGE_TYPE_SSD,
+)
+
+matplotlib.use("Agg")
 
 API_URL = os.environ.get("API_URL", "http://localhost:8000")
+DATA_PATH = Path(__file__).parent.parent / "data" / "processed" / "laptop_price_features.csv"
+PRODUCT_FAMILY_FALLBACK = "Unbekannt/Sonstige"
 
 st.set_page_config(
     page_title="Laptop-Preisvorhersage",
@@ -22,173 +30,195 @@ st.set_page_config(
     layout="wide",
 )
 
-#**********************************************************
-#                   App Style
-#**********************************************************
 
-st.markdown("""
-<style>
-    .price-box {
-        background: #1E293B; border-radius: 12px; padding: 1.5rem;
-        text-align: center; margin-bottom: 1rem;
-    }
-    .price-value { font-size: 3rem; font-weight: 700; color: #3B82F6; }
-    .price-range { font-size: 1rem; color: #94A3B8; margin-top: 0.3rem; }
-    .section-title { font-size: 1.1rem; font-weight: 600; color: #E2E8F0;
-                     margin: 1.2rem 0 0.5rem 0; }
-</style>
-""", unsafe_allow_html=True)
+@st.cache_data
+def load_feature_data() -> pd.DataFrame:
+    """Load the prepared feature categories used by the prediction form."""
+    return pd.read_csv(DATA_PATH)
 
-#**********************************************************
-#                   Sidebar
-#**********************************************************
+
+def category_options(data: pd.DataFrame, column: str) -> list[str]:
+    """Return sorted non-empty category values for one GUI field."""
+    return sorted(data[column].dropna().astype(str).unique().tolist())
+
+
+def numeric_value(
+    data: pd.DataFrame,
+    column: str,
+    step: float = 0.1,
+    disabled: bool = False,
+    key: str | None = None,
+) -> float:
+    """Render a bounded numeric input based on the selected company's data."""
+    if disabled:
+        minimum = maximum = value = 0.0
+    else:
+        minimum = float(data[column].min())
+        maximum = float(data[column].max())
+        value = float(data[column].median())
+    return float(
+        st.number_input(
+            column,
+            min_value=minimum,
+            max_value=maximum,
+            value=value,
+            step=step,
+            format="%.4f" if step < 0.01 else "%.2f",
+            disabled=disabled,
+            key=key,
+        )
+    )
+
+
+try:
+    feature_data = load_feature_data()
+except FileNotFoundError:
+    st.error(f"Vorbereitete Feature-Datei nicht gefunden: {DATA_PATH}")
+    st.stop()
 
 with st.sidebar:
-    st.title("💻 Laptop-Specs")
+    st.title("Laptop-Specs")
+    st.markdown("Die Auswahlwerte stammen aus `laptop_price_features.csv`.")
     st.markdown("---")
 
-    brand = st.selectbox("Marke", [
-        "Lenovo", "HP", "Dell", "Asus", "Acer", "Apple",
-        "Microsoft", "Samsung", "MSI", "LG", "Andere",
-    ])
+    companies = category_options(feature_data, "company")
+    company = st.selectbox("Hersteller", companies)
+    company_data = feature_data[feature_data["company"] == company]
 
-    cpu = st.selectbox("Prozessor", [
-        "Intel Core i3", "Intel Core i5", "Intel Core i7", "Intel Core i9",
-        "Intel Core Ultra 5", "Intel Core Ultra 7", "Intel Core Ultra 9",
-        "AMD Ryzen 3", "AMD Ryzen 5", "AMD Ryzen 7", "AMD Ryzen 9",
-        "Apple M1", "Apple M2", "Apple M3", "Apple M3 Pro", "Apple M3 Max",
-        "Snapdragon X Elite",
-    ])
+    inches = numeric_value(company_data, "inches")
+    ram_gb = numeric_value(company_data, "ram_gb", step=1.0)
+    cpu_speed_ghz = numeric_value(company_data, "cpu_speed_ghz")
+    display_pixels = numeric_value(company_data, "display_pixels", step=1.0)
+    display_ppi = numeric_value(company_data, "display_ppi")
+    type_name = st.selectbox("Gerätetyp", category_options(company_data, "type_name"))
+    product_families = category_options(company_data, "product_family")
+    if PRODUCT_FAMILY_FALLBACK not in product_families:
+        product_families.append(PRODUCT_FAMILY_FALLBACK)
+    st.caption("Produktfamilie ist herstellerabhängig und durchsuchbar.")
+    product_family = st.selectbox("Produktfamilie", product_families)
+    cpu_family = st.selectbox("CPU-Familie", category_options(company_data, "cpu_family"))
+    gpu_family = st.selectbox("GPU-Familie", category_options(company_data, "gpu_family"))
+    operating_system = st.selectbox(
+        "Betriebssystem", category_options(company_data, "operating_system")
+    )
+    storage_type = st.selectbox("Speichertyp", category_options(company_data, "storage_type"))
+    ssd_capacity_gb = numeric_value(
+        company_data,
+        "ssd_capacity_gb",
+        step=1.0,
+        disabled=storage_type == STORAGE_TYPE_HDD,
+        key=f"ssd_capacity_gb_{storage_type}",
+    )
+    hdd_capacity_gb = numeric_value(
+        company_data,
+        "hdd_capacity_gb",
+        step=1.0,
+        disabled=storage_type == STORAGE_TYPE_SSD,
+        key=f"hdd_capacity_gb_{storage_type}",
+    )
+    storage_capacity_gb = ssd_capacity_gb + hdd_capacity_gb
+    st.caption(f"Gesamtkapazität: {storage_capacity_gb:.0f} GB")
+    resolution_class = st.selectbox(
+        "Auflösungsklasse", category_options(company_data, "resolution_class")
+    )
 
-    gpu = st.selectbox("Grafikkarte", [
-        "Integriert (Intel UHD / AMD Radeon)",
-        "NVIDIA RTX 4050", "NVIDIA RTX 4060", "NVIDIA RTX 4070", "NVIDIA RTX 4080",
-        "NVIDIA RTX 3060", "NVIDIA RTX 3070",
-        "AMD RX 6600M", "AMD RX 7600M",
-        "Apple GPU (integriert)",
-    ])
-
-    ram_gb = st.select_slider("RAM (GB)", options=[4, 8, 16, 32, 64], value=16)
-
-    storage_gb = st.select_slider("Speicher (GB)", options=[128, 256, 512, 1024, 2048], value=512)
-    storage_type = st.radio("Speichertyp", ["SSD", "HDD"], horizontal=True)
-
-    display_inch = st.slider("Display-Größe (Zoll)", 11.0, 18.0, 15.6, step=0.1)
-
-    resolution = st.selectbox("Auflösung", [
-        "1920x1080 (Full HD)", "2560x1600 (QHD)", "3840x2160 (4K UHD)",
-        "2560x1440 (QHD)", "1366x768 (HD)", "2880x1800 (Retina)",
-    ])
-
-    os_choice = st.selectbox("Betriebssystem", [
-        "Windows 11", "Windows 11 Home", "Windows 11 Pro",
-        "macOS", "Linux", "Ohne OS",
-    ])
-
-    weight_kg = st.slider("Gewicht (kg)", 0.9, 4.0, 1.8, step=0.1)
+    has_touchscreen = st.checkbox("Touchscreen", value=False)
+    has_ips = st.checkbox("IPS-Display", value=True)
+    has_retina = st.checkbox("Retina-Display", value=False)
+    has_dedicated_gpu = st.checkbox("Dedizierte GPU", value=False)
 
     st.markdown("---")
     predict_btn = st.button("Preis vorhersagen", type="primary", use_container_width=True)
 
-#**********************************************************
-#                   Main Area
-#**********************************************************
-
 st.title("Laptop-Preisvorhersage")
-st.markdown("*End-to-End ML Pipeline · MLflow · SHAP Explainability*")
 
 tab_predict, tab_shap = st.tabs(["Vorhersage", "SHAP Analyse"])
 
 with tab_predict:
     if predict_btn:
-        payload = {
-            "brand":        brand,
-            "cpu":          cpu,
-            "gpu":          gpu,
-            "ram_gb":       ram_gb,
-            "storage_gb":   storage_gb,
+        payload: dict[str, Any] = {
+            "inches": inches,
+            "ram_gb": ram_gb,
+            "cpu_speed_ghz": cpu_speed_ghz,
+            "display_pixels": display_pixels,
+            "display_ppi": display_ppi,
+            "storage_capacity_gb": storage_capacity_gb,
+            "ssd_capacity_gb": ssd_capacity_gb,
+            "hdd_capacity_gb": hdd_capacity_gb,
+            "company": company,
+            "type_name": type_name,
+            "product_family": product_family,
+            "cpu_family": cpu_family,
+            "gpu_family": gpu_family,
+            "operating_system": operating_system,
             "storage_type": storage_type,
-            "display_inch": display_inch,
-            "resolution":   resolution.split(" ")[0],
-            "os":           os_choice,
-            "weight_kg":    weight_kg,
+            "resolution_class": resolution_class,
+            "has_touchscreen": has_touchscreen,
+            "has_ips": has_ips,
+            "has_retina": has_retina,
+            "has_dedicated_gpu": has_dedicated_gpu,
         }
 
         with st.spinner("Berechne Preis …"):
             try:
                 resp = requests.post(f"{API_URL}/predict", json=payload, timeout=30)
                 resp.raise_for_status()
-                data = resp.json()
+                result = resp.json()
             except requests.exceptions.ConnectionError:
                 st.error("API nicht erreichbar. Starte zuerst: `uvicorn api.main:app --reload`")
                 st.stop()
-            except Exception as e:
-                st.error(f"Fehler: {e}")
+            except Exception as exc:
+                st.error(f"Fehler: {exc}")
                 st.stop()
 
         col1, col2 = st.columns([1, 2])
-
         with col1:
-            price = data["predicted_price"]
-            low, high = data["confidence_interval"]
-            st.markdown(f"""
-            <div class="price-box">
-                <div class="price-value">€ {price:,.0f}</div>
-                <div class="price-range">Konfidenzintervall: €{low:,.0f} – €{high:,.0f}</div>
-            </div>
-            """, unsafe_allow_html=True)
-
-            st.markdown('<div class="section-title">Top SHAP-Treiber</div>', unsafe_allow_html=True)
-            shap_vals = data["shap_values"]
-            shap_sorted = sorted(shap_vals.items(), key=lambda x: abs(x[1]), reverse=True)[:8]
-            for feat, val in shap_sorted:
-                color = "#10B981" if val > 0 else "#F87171"
-                sign  = "+" if val > 0 else ""
-                st.markdown(
-                    f"<span style='color:{color};font-weight:600'>{sign}€{val:,.1f}</span>"
-                    f"  `{feat}`",
-                    unsafe_allow_html=True,
-                )
+            render_prediction_card(result)
+            st.markdown("#### Wichtigste SHAP-Treiber")
+            shap_values = result["shap_values"]
+            shap_sorted = sorted(shap_values.items(), key=lambda item: abs(item[1]), reverse=True)[
+                :8
+            ]
+            for feature, value in shap_sorted:
+                sign = "+" if value > 0 else ""
+                st.markdown(f"{sign}€ {value:,.1f}  `{feature}`")
 
         with col2:
-            if data.get("shap_plot_base64"):
-                st.markdown('<div class="section-title">SHAP Waterfall-Chart</div>',
-                            unsafe_allow_html=True)
-                img_bytes = base64.b64decode(data["shap_plot_base64"])
-                st.image(img_bytes, use_container_width=True)
+            if result.get("shap_plot_base64"):
+                st.markdown("#### SHAP Waterfall-Chart")
+                st.image(
+                    base64.b64decode(result["shap_plot_base64"]),
+                    use_container_width=True,
+                )
 
         st.markdown("---")
-        st.markdown('<div class="section-title">Modell-Vergleich (alle MLflow-Runs)</div>',
-                    unsafe_allow_html=True)
+        st.markdown("#### Modell-Vergleich")
         try:
             runs_resp = requests.get(f"{API_URL}/models", timeout=10)
-            if runs_resp.ok:
+            if runs_resp.ok and runs_resp.json():
                 runs = runs_resp.json()
-                if runs:
-                    df_runs = pd.DataFrame(runs)
-                    metrics_df = pd.json_normalize(df_runs["metrics"])
-                    display_cols = [c for c in ["rmse", "mae", "r2", "mape"] if c in metrics_df.columns]
-                    df_show = pd.concat([df_runs[["run_name"]], metrics_df[display_cols]], axis=1)
-                    df_show.columns = ["Modell"] + [c.upper() for c in display_cols]
-                    st.dataframe(df_show.style.highlight_max(subset=["R2"], color="#86EFAC")
-                                 .highlight_min(subset=["RMSE", "MAE"], color="#86EFAC"),
-                                 use_container_width=True)
+                runs_frame = pd.DataFrame(runs)
+                metrics_frame = pd.json_normalize(runs_frame["metrics"])
+                display_cols = [
+                    column
+                    for column in ["rmse", "mae", "r2", "mape"]
+                    if column in metrics_frame.columns
+                ]
+                display_frame = pd.concat(
+                    [runs_frame[["run_name"]], metrics_frame[display_cols]], axis=1
+                )
+                display_frame.columns = ["Modell"] + [column.upper() for column in display_cols]
+                st.dataframe(display_frame, use_container_width=True)
         except Exception:
             st.info("Modell-Vergleich nicht verfügbar (MLflow-Server läuft?)")
-
     else:
         st.info("Laptop-Specs in der Sidebar einstellen und auf **Preis vorhersagen** klicken.")
-
-        with st.expander("Wie funktioniert die App?"):
-            st.markdown("""
-            **BESCHREIBUNG einfügen!!!**
-            """)
 
 with tab_shap:
     st.markdown("### SHAP Global Feature Importance")
     st.markdown(
-        "Zeigt, welche Laptop-Merkmale den Preis über alle Trainingsdaten hinweg "
-        "am stärksten beeinflussen."
+        "Die Plots zeigen, welche vorbereiteten Laptop-Merkmale den Preis über "
+        "alle Trainingsdaten hinweg am stärksten beeinflussen."
     )
     try:
         shap_resp = requests.get(f"{API_URL}/shap/summary", timeout=15)
@@ -197,16 +227,16 @@ with tab_shap:
             col_a, col_b = st.columns(2)
             with col_a:
                 st.markdown("**Beeswarm Summary Plot**")
-                st.caption("Jeder Punkt = ein Laptop. Farbe = Feature-Wert (rot=hoch, blau=niedrig).")
                 st.image(base64.b64decode(shap_data["summary_b64"]), use_container_width=True)
             with col_b:
                 if shap_data.get("bar_b64"):
                     st.markdown("**Mean |SHAP| — Globale Wichtigkeit**")
-                    st.caption("Durchschnittlicher absoluter SHAP-Wert je Feature.")
                     st.image(base64.b64decode(shap_data["bar_b64"]), use_container_width=True)
         elif shap_resp.status_code == 404:
-            st.warning("SHAP-Plots noch nicht generiert. Training einmal ausführen:\n"
-                       "```\npython -m src.train --data data/raw/laptops_synthetic_2026-06-15.csv\n```")
+            st.warning(
+                "SHAP-Plots noch nicht generiert. Training einmal ausführen:\n"
+                "```\npython -m src.train\n```"
+            )
         else:
             st.error(f"API-Fehler: {shap_resp.status_code}")
     except requests.exceptions.ConnectionError:

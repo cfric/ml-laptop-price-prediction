@@ -1,5 +1,7 @@
 PYTHON    := .venv/bin/python
 PIP       := .venv/bin/pip
+RUFF      := .venv/bin/ruff
+MYPY      := .venv/bin/mypy
 UVICORN   := .venv/bin/uvicorn
 STREAMLIT := .venv/bin/streamlit
 COMPOSE   := $(shell docker compose version >/dev/null 2>&1 && echo "docker compose" || echo "docker-compose")
@@ -18,6 +20,8 @@ help:
 	@echo "  make app          Start Streamlit frontend  (localhost:8501)"
 	@echo "  make mlflow       Start MLflow UI  (localhost:5000)"
 	@echo "  make test         Run test suite"
+	@echo "  make lint         Run Ruff checks"
+	@echo "  make typecheck    Run Mypy"
 	@echo "  make scrape-check    Test NBB connectivity (run from Heimnetzwerk!)"
 	@echo "  make scrape-nbb      Run NBB scraper (10 pages, with detail pages)"
 	@echo "  make scrape-nbb-fast Run NBB scraper (10 pages, listing-only, faster)"
@@ -33,7 +37,7 @@ help:
 setup:
 	python3 -m venv .venv
 	$(PIP) install --upgrade pip
-	$(PIP) install -r requirements.txt
+	$(PIP) install -r requirements-dev.txt
 	$(PYTHON) -m playwright install chromium
 
 # ─── Core pipeline ────────────────────────────────────────────────────────────
@@ -48,7 +52,7 @@ api:
 
 .PHONY: app
 app:
-	$(STREAMLIT) run app/streamlit_app.py --server.port 8501
+	PYTHONPATH=. $(STREAMLIT) run app/streamlit_app.py --server.port 8501
 
 .PHONY: mlflow
 mlflow:
@@ -59,6 +63,15 @@ mlflow:
 .PHONY: test
 test:
 	$(PYTHON) -m pytest tests/ -v
+
+.PHONY: lint
+lint:
+	$(RUFF) check .
+	$(RUFF) format --check .
+
+.PHONY: typecheck
+typecheck:
+	$(MYPY) src api app tests
 
 # ─── Scraping ─────────────────────────────────────────────────────────────────
 
